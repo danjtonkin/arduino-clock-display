@@ -28,18 +28,4 @@ The time comes from the internet (NTP) over WiFi and re-syncs about once an hour
 | `NIGHT_START_HOUR` / `NIGHT_END_HOUR` | 19 / 7 |
 | `USE_24_HOUR` | false |
 
-## Screenshots
-
-The board can send its own screen over USB. Close the Arduino IDE Serial Monitor, then run:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\screenshot.ps1 -Port COM3
-```
-
-This writes `screenshots/analog.png` and `screenshots/digital.png` (it needs Node.js). It works by sending `a` or `d` over serial; the board replies with the raw frame.
-
-## Notes
-
-The screen is drawn in two half-height strips, because a full-screen 16-bit buffer (115 KB) doesn't fit in one block of RAM alongside WiFi.
-
 The backlight is wired straight to 3V3, so the screen can't be dimmed at night in software. If you want that, wire BL to a GPIO pin instead.
