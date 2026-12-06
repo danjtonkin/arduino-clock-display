@@ -31,6 +31,9 @@ const int NIGHT_END_HOUR   = 7;         // 7 am
 
 const bool USE_24_HOUR = false;
 
+// Which picture to draw (declared up here for Arduino's auto-prototypes)
+enum Face { FACE_ANALOG, FACE_DIGITAL, FACE_WAITING };
+
 // ============================================================
 // Display configuration (same wiring as statusled)
 // ============================================================
@@ -84,11 +87,15 @@ public:
 };
 
 LGFX display;
-LGFX_Sprite fb(&display);   // full-screen frame buffer: no flicker
+// Half-screen frame buffer (240x120, 16-bit = 57 KB). Each frame is drawn
+// twice, once per half, because a full 115 KB buffer doesn't fit in one
+// block of RAM next to WiFi.
+LGFX_Sprite fb(&display);
 
 const int W  = 240;
 const int CX = 120;
-const int CY = 120;
+const int BAND = 120;   // height of one half-screen strip
+int CY = 120;           // centre y inside the strip being drawn
 
 // ============================================================
 // Colors
@@ -369,7 +376,7 @@ void drawDigital(const struct tm& t, int ms)
     // Day of the week
     fb.setFont(&fonts::FreeSansBold12pt7b);
     fb.setTextColor(C(255, 215, 60));
-    fb.drawString(DAY_NAMES[t.tm_wday], CX, 62);
+    fb.drawString(DAY_NAMES[t.tm_wday], CX, CY - 58);
 
     // Big time, each character its own color
     int hour = t.tm_hour;
@@ -412,53 +419,20 @@ void drawDigital(const struct tm& t, int ms)
                  MONTH_NAMES[t.tm_mon], t.tm_mday);
     fb.setFont(&fonts::FreeSansBold9pt7b);
     fb.setTextColor(C(255, 140, 200));
-    fb.drawString(line, CX, 164);
+    fb.drawString(line, CX, CY + 44);
 
     // Friendly greeting
     fb.setFont(&fonts::FreeSans9pt7b);
     fb.setTextColor(C(140, 220, 255));
-    fb.drawString(greeting(t), CX, 189);
-}
-
-// ============================================================
-// Flip animation: squash the current picture to a sliver, then
-// stretch the new one back out, like turning over a card.
-// ============================================================
-void pushScaled(float zx)
-{
-    if (zx < 0.02f) zx = 0.02f;
-    int half = (int)(W * zx / 2) + 1;
-    display.startWrite();
-    fb.pushRotateZoom(CX, CY, 0, zx, 1.0f);
-    display.fillRect(0, 0, CX - half, W, BLACK);
-    display.fillRect(CX + half, 0, W - (CX + half), W, BLACK);
-    display.endWrite();
-}
-
-void flipTo(bool digital)
-{
-    const int STEPS = 9;
-    for (int i = 1; i <= STEPS; i++)
-    {
-        float k = (float)i / STEPS;
-        pushScaled(cosf(k * HALF_PI));
-    }
-
-    struct tm t; int ms;
-    getNow(t, ms);
-    if (digital) drawDigital(t, ms); else drawAnalog(t, ms);
-
-    for (int i = STEPS - 1; i >= 0; i--)
-    {
-        float k = (float)i / STEPS;
-        pushScaled(cosf(k * HALF_PI));
-    }
+    fb.drawString(greeting(t), CX, CY + 69);
 }
 
 // ============================================================
 // Waiting-for-time screen
 // ============================================================
-void drawWaiting(const char* msg)
+const char* waitMsg = "";
+
+void drawWaiting()
 {
     uint32_t now = millis();
     fb.fillScreen(BLACK);
@@ -471,12 +445,102 @@ void drawWaiting(const char* msg)
     fb.setTextDatum(middle_center);
     fb.setFont(&fonts::FreeSansBold12pt7b);
     fb.setTextColor(WHITE);
-    fb.drawString("Setting", CX, 100);
-    fb.drawString("the clock...", CX, 128);
+    fb.drawString("Setting", CX, CY - 20);
+    fb.drawString("the clock...", CX, CY + 8);
     fb.setFont(&fonts::FreeSans9pt7b);
     fb.setTextColor(C(255, 140, 200));
-    fb.drawString(msg, CX, 165);
-    fb.pushSprite(0, 0);
+    fb.drawString(waitMsg, CX, CY + 45);
+}
+
+// ============================================================
+// Screen rendering: draw the top half, push it, then the bottom.
+// zx < 1 squashes the picture sideways for the flip animation.
+// ============================================================
+
+void drawBand(Face face, const struct tm& t, int ms, int band)
+{
+    CY = 120 - band * BAND;
+    switch (face)
+    {
+        case FACE_ANALOG:  drawAnalog(t, ms);  break;
+        case FACE_DIGITAL: drawDigital(t, ms); break;
+        case FACE_WAITING: drawWaiting();      break;
+    }
+    CY = 120;
+}
+
+void renderScreen(Face face, const struct tm& t, int ms, float zx = 1.0f)
+{
+    bool squashed = zx < 0.999f;
+    if (zx < 0.02f) zx = 0.02f;
+
+    display.startWrite();
+    for (int band = 0; band < 2; band++)
+    {
+        drawBand(face, t, ms, band);
+        if (squashed)
+            fb.pushRotateZoom(fb.getPivotX(), band * BAND + fb.getPivotY(), 0, zx, 1.0f);
+        else
+            fb.pushSprite(0, band * BAND);
+    }
+
+    if (squashed)
+    {
+        int half = (int)(W * zx / 2) + 1;
+        display.fillRect(0, 0, CX - half, W, BLACK);
+        display.fillRect(CX + half, 0, W - (CX + half), W, BLACK);
+    }
+    display.endWrite();
+}
+
+// Flip animation: squash the current picture to a sliver, then
+// stretch the new one back out, like turning over a card.
+void flipTo(bool digital, const struct tm& before, int beforeMs)
+{
+    const int STEPS = 8;
+    Face from = digital ? FACE_ANALOG : FACE_DIGITAL;
+    Face to   = digital ? FACE_DIGITAL : FACE_ANALOG;
+
+    for (int i = 1; i <= STEPS; i++)
+        renderScreen(from, before, beforeMs, cosf((float)i / STEPS * HALF_PI));
+
+    for (int i = STEPS - 1; i >= 1; i--)
+    {
+        struct tm t; int ms;
+        getNow(t, ms);
+        renderScreen(to, t, ms, cosf((float)i / STEPS * HALF_PI));
+    }
+}
+
+// ============================================================
+// Screenshots over USB serial. Send 'a' (dial) or 'd' (digital)
+// at 115200 baud; the board replies with
+//   SHOT <w> <h>\n  then w*h RGB565 pixels (big-endian), then \nEND\n
+// tools/screenshot.js turns that into a PNG.
+// ============================================================
+void sendScreenshot(Face face)
+{
+    struct tm t; int ms;
+    getNow(t, ms);
+    Serial.printf("\nSHOT %d %d\n", W, W);
+    for (int band = 0; band < 2; band++)
+    {
+        drawBand(face, t, ms, band);
+        // The sprite stores RGB565 byte-swapped (big-endian), as sent to the panel
+        Serial.write((const uint8_t*)fb.getBuffer(), W * BAND * 2);
+    }
+    Serial.flush();
+    Serial.print("\nEND\n");
+}
+
+void checkSerialCommands()
+{
+    while (Serial.available())
+    {
+        int c = Serial.read();
+        if (c == 'a') sendScreenshot(FACE_ANALOG);
+        else if (c == 'd') sendScreenshot(FACE_DIGITAL);
+    }
 }
 
 // ============================================================
@@ -522,12 +586,8 @@ void setup()
 
     // Allocate the frame buffer before WiFi takes its share of RAM
     fb.setColorDepth(16);
-    if (!fb.createSprite(W, W))
-    {
-        Serial.println("16-bit frame buffer failed, using 8-bit");
-        fb.setColorDepth(8);
-        fb.createSprite(W, W);
-    }
+    if (!fb.createSprite(W, BAND))
+        Serial.println("Frame buffer allocation failed!");
     Serial.printf("Free heap after frame buffer: %u\n", ESP.getFreeHeap());
 
     startNetwork();
@@ -537,11 +597,17 @@ void loop()
 {
     if (!timeValid())
     {
-        const char* msg = WiFi.status() == WL_CONNECTED ? "Asking the internet" : "Finding WiFi";
-        drawWaiting(msg);
-        delay(30);
+        waitMsg = WiFi.status() == WL_CONNECTED ? "Asking the internet" : "Finding WiFi";
+        struct tm t = {};
+        renderScreen(FACE_WAITING, t, 0);
+        delay(20);
         return;
     }
+
+    checkSerialCommands();
+
+    static struct tm lastT;
+    static int lastMs = 0;
 
     struct tm t; int ms;
     getNow(t, ms);
@@ -557,13 +623,13 @@ void loop()
     else if (wantDigital != showingDigital)
     {
         showingDigital = wantDigital;
-        flipTo(showingDigital);
+        flipTo(showingDigital, lastT, lastMs);
         getNow(t, ms);
     }
 
-    if (showingDigital) drawDigital(t, ms);
-    else                drawAnalog(t, ms);
-    fb.pushSprite(0, 0);
+    renderScreen(showingDigital ? FACE_DIGITAL : FACE_ANALOG, t, ms);
+    lastT = t;
+    lastMs = ms;
 
-    delay(15);
+    delay(10);
 }
